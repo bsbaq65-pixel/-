@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>AR Draw</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #000;
+    touch-action: none;
+    -webkit-user-select: none; user-select: none;
+    font-family: 'Courier New', monospace;
+  }
+  #container { position: fixed; top: 0; left: 0; width: 100%; height: 100%; }
+  video { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+
+  /* Два canvas — один для видео+руки, один для рисунка */
+  #camCanvas  { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+  #drawCanvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+
+  #hud {
+    position: absolute; top: 0; left: 0;
+    pointer-events: none; z-index: 10; padding: 10px;
+  }
+  #fps   { color: #0f0; font-size: 13px; text-shadow: 0 0 8px #0f0; }
+  #gesture { color: #0ff; font-size: 12px; margin-top: 4px; text-shadow: 0 0 6px #0ff; min-height: 18px; }
+
+  /* Палитра цветов */
+  #palette {
+    position: absolute; top: 50%; right: 12px;
+    transform: translateY(-50%);
+    display: flex; flex-direction: column; gap: 6px;
+    z-index: 20; pointer-events: none;
+  }
+  .swatch {
+    width: 28px; height: 28px;
+    border-radius: 50%;
+    border: 2px solid rgba(255,255,255,0.3);
+    transition: transform 0.2s, border-color 0.2s;
+  }
+  .swatch.active {
+    border-color: #fff;
+    transform: scale(1.35);
+    box-shadow: 0 0 10px rgba(255,255,255,0.7);
+  }
+
+  /* Текущий цвет + кисть */
+  #brushInfo {
+    position: absolute; bottom: 70px; left: 50%;
+    transform: translateX(-50%);
+    display: flex; align-items: center; gap: 10px;
+    pointer-events: none; z-index: 20;
+  }
+  #colorDot {
+    width: 22px; height: 22px; border-radius: 50%;
+    border: 2px solid #fff;
+    box-shadow: 0 0 10px currentColor;
+  }
+  #colorName {
+    color: #fff; font-size: 12px;
+    text-shadow: 0 0 6px #fff;
+  }
+
+  #controls {
+    position: absolute; bottom: 12px; left: 50%;
+    transform: translateX(-50%);
+    display: flex; gap: 8px; z-index: 20;
+  }
+  button {
+    background: rgba(0,0,0,0.85); border: 1px solid #0f0; color: #0f0;
+    padding: 9px 14px; font-family: 'Courier New'; font-size: 11px;
+    cursor: pointer; letter-spacing: 1px;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+  button:active { background: #0f0; color: #000; }
+
+  #statusMsg {
+    position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%,-50%);
+    color: #0f0; font-size: 14px; text-align: center;
+    text-shadow: 0 0 10px #0f0; z-index: 30; pointer-events: none;
+  }
+
+  /* Курсор рисования */
+  #cursor {
+    position: absolute; width: 20px; height: 20px;
+    border-radius: 50%; border: 2px solid #fff;
+    pointer-events: none; z-index: 25;
+    transform: translate(-50%, -50%);
+    transition: background 0.2s;
+    display: none;
+  }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="camCanvas"></canvas>
+  <canvas id="drawCanvas"></canvas>
+
+  <div id="hud">
+    <div id="fps">FPS: --</div>
+    <div id="gesture">✋ НАВЕДИ РУКУ</div>
+  </div>
+
+  <div id="palette"></div>
+
+  <div id="brushInfo">
+    <div id="colorDot"></div>
+    <div id="colorName">БЕЛЫЙ</div>
+  </div>
+
+  <div id="controls">
+    <button onclick="switchCam('user')">📱 ФРОНТ</button>
+    <button onclick="switchCam('environment')">📷 ЗАДНЯЯ</button>
+    <button onclick="clearDrawing()">🗑 ОЧИСТИТЬ</button>
+  </div>
+
+  <div id="statusMsg">⟳ Загрузка...</div>
+  <div id="cursor"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script>
+// ════════════════════════════════════════
+//  CANVAS SETUP
+// ════════════════════════════════════════
+const video     = document.getElementById('video');
+const camCanvas = document.getElementById('camCanvas');
+const drawCanvas= document.getElementById('drawCanvas');
+const camCtx    = camCanvas.getContext('2d');
+const drawCtx   = drawCanvas.getContext('2d');
+const statusEl  = document.getElementById('statusMsg');
+const fpsEl     = document.getElementById('fps');
+const gestureEl = document.getElementById('gesture');
+const cursorEl  = document.getElementById('cursor');
+const paletteEl = document.getElementById('palette');
+const colorDot  = document.getElementById('colorDot');
+const colorName = document.getElementById('colorName');
+
+let W = 640, H = 480;
+let currentFacing = 'user';
+let mpCam = null, currentStream = null;
+
+// FPS
+let fc = 0, fpsT = 0, fps = 0;
+
+// ════════════════════════════════════════
+//  COLORS
+// ════════════════════════════════════════
+const COLORS = [
+  { hex: '#ffffff', name: 'БЕЛЫЙ'    },
+  { hex: '#ff3333', name: 'КРАСНЫЙ'  },
+  { hex: '#ff8800', name: 'ОРАНЖЕВЫЙ'},
+  { hex: '#ffee00', name: 'ЖЁЛТЫЙ'  },
+  { hex: '#00ff44', name: 'ЗЕЛЁНЫЙ'  },
+  { hex: '#00ccff', name: 'ГОЛУБОЙ'  },
+  { hex: '#8844ff', name: 'ФИОЛЕТОВЫЙ'},
+  { hex: '#ff44cc', name: 'РОЗОВЫЙ'  },
+];
+let colorIdx = 0;
+
+function buildPalette() {
+  paletteEl.innerHTML = '';
+  COLORS.forEach((c, i) => {
+    const d = document.createElement('div');
+    d.className = 'swatch' + (i === colorIdx ? ' active' : '');
+    d.style.background = c.hex;
+    paletteEl.appendChild(d);
+  });
+  colorDot.style.background = COLORS[colorIdx].hex;
+  colorName.textContent = COLORS[colorIdx].name;
+}
+buildPalette();
+
+function setColor(idx) {
+  colorIdx = (idx + COLORS.length) % COLORS.length;
+  buildPalette();
+}
+
+// ════════════════════════════════════════
+//  DRAWING STATE
+// ════════════════════════════════════════
+const DRAW_SIZE  = 6;
+const ERASE_SIZE = 40;
+
+let isDrawing   = false;
+let lastDrawX   = null;
+let lastDrawY   = null;
+
+// Для определения жестов левой руки
+const gesture = {
+  leftSwipeDown1: false,  // один палец вниз — следующий цвет
+  leftSwipeDown2: false,  // два пальца вниз — предыдущий цвет
+  lastLeftY1: null,       // предыдущая Y указательного (лево)
+  lastLeftY2: null,       // предыдущая Y среднего (лево)
+  cooldown: 0,
+};
+
+// ════════════════════════════════════════
+//  HAND SKELETON
+// ════════════════════════════════════════
+const HAND_CONN = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[0,17],[17,18],[18,19],[19,20],
+];
+const TIPS = [4,8,12,16,20];
+// PIP = суставы под кончиками
+const PIPS = [3,6,10,14,18];
+
+// ════════════════════════════════════════
+//  MEDIAPIPE
+// ════════════════════════════════════════
+let lastHands = null;
+
+const mpHands = new Hands({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+});
+mpHands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.72,
+  minTrackingConfidence: 0.65,
+});
+mpHands.onResults(r => { lastHands = r; drawFrame(); });
+
+// ════════════════════════════════════════
+//  CAMERA
+// ════════════════════════════════════════
+async function startCamera(facing) {
+  currentFacing = facing;
+  if (mpCam) { mpCam.stop(); mpCam = null; }
+  if (currentStream) currentStream.getTracks().forEach(t => t.stop());
+
+  try {
+    currentStream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: facing,
+        width:  { ideal: 640 },
+        height: { ideal: 480 },
+      }
+    });
+    video.srcObject = currentStream;
+    await new Promise(r => { video.onloadedmetadata = r; });
+    video.play();
+
+    W = video.videoWidth  || 640;
+    H = video.videoHeight || 480;
+    camCanvas.width  = W; camCanvas.height  = H;
+    drawCanvas.width = W; drawCanvas.height = H;
+
+    // drawCanvas растягивается на весь экран через CSS
+    // camCanvas тоже — используем contain чтобы не тянуло
+    [camCanvas, drawCanvas].forEach(c => {
+      c.style.width  = '100vw';
+      c.style.height = '100vh';
+      c.style.objectFit = 'cover';
+    });
+
+    mpCam = new Camera(video, {
+      onFrame: async () => { await mpHands.send({ image: video }); },
+      width: W, height: H,
+    });
+    mpCam.start();
+    statusEl.style.display = 'none';
+
+  } catch(e) {
+    statusEl.innerHTML = '❌ НЕТ ДОСТУПА К КАМЕРЕ<br><small style="color:#888">Нужен HTTPS</small>';
+  }
+}
+
+function switchCam(fm) { startCamera(fm); }
+
+function clearDrawing() {
+  drawCtx.clearRect(0, 0, W, H);
+  lastDrawX = null; lastDrawY = null;
+}
+
+// ════════════════════════════════════════
+//  COORDINATE HELPER
+// ════════════════════════════════════════
+function lmX(lm) {
+  return currentFacing === 'user' ? (1 - lm.x) * W : lm.x * W;
+}
+function lmY(lm) { return lm.y * H; }
+
+// ════════════════════════════════════════
+//  GESTURE DETECTION
+// ════════════════════════════════════════
+// Считаем сколько пальцев поднято (кроме большого)
+function countFingers(kps, rawLms) {
+  let count = 0;
+  // Указательный, средний, безымянный, мизинец
+  const pairs = [[8,6],[12,10],[16,14],[20,18]];
+  pairs.forEach(([tip, pip]) => {
+    if (rawLms[tip].y < rawLms[pip].y) count++;
+  });
+  return count;
+}
+
+// Большой палец поднят?
+function isThumbUp(rawLms, isRightHand) {
+  // Для правой руки: tip.x < pip.x (зеркально)
+  if (isRightHand) return rawLms[4].x < rawLms[3].x;
+  else             return rawLms[4].x > rawLms[3].x;
+}
+
+// Указательный смотрит вниз?
+function isFingerPointingDown(rawLms, fingerTip, fingerPip) {
+  return rawLms[fingerTip].y > rawLms[fingerPip].y + 0.05;
+}
+
+// ════════════════════════════════════════
+//  MAIN FRAME
+// ════════════════════════════════════════
+function drawFrame() {
+  // FPS
+  fc++;
+  const now = performance.now();
+  if (now - fpsT >= 1000) { fps = fc; fc = 0; fpsT = now; fpsEl.textContent = `FPS: ${fps}`; }
+
+  if (W !== video.videoWidth && video.videoWidth > 0) {
+    W = video.videoWidth; H = video.videoHeight;
+    camCanvas.width = W; camCanvas.height = H;
+    drawCanvas.width = W; drawCanvas.height = H;
+  }
+
+  // Видео
+  camCtx.save();
+  if (currentFacing === 'user') { camCtx.translate(W, 0); camCtx.scale(-1, 1); }
+  camCtx.drawImage(video, 0, 0, W, H);
+  camCtx.restore();
+
+  if (gesture.cooldown > 0) gesture.cooldown--;
+
+  let gestureText = '✋ НАВЕДИ РУКУ';
+  let anyHand = false;
+
+  if (lastHands?.multiHandLandmarks?.length) {
+    anyHand = true;
+
+    lastHands.multiHandLandmarks.forEach((lms, idx) => {
+      const rawLabel = lastHands.multiHandedness?.[idx]?.label || 'Right';
+      // Коррекция для фронталки (MediaPipe отдаёт зеркально)
+      const isLeft = currentFacing === 'user'
+        ? rawLabel === 'Right'   // зеркало
+        : rawLabel === 'Left';
+
+      const kps = lms.map(lm => ({ x: lmX(lm), y: lmY(lm) }));
+      const color = isLeft ? '#ff69b4' : '#ffffff';
+      const label = isLeft ? 'L' : 'R';
+
+      // Рисуем скелет руки
+      drawHandSkeleton(camCtx, kps, color, label);
+
+      const fingers = countFingers(kps, lms);
+
+      if (!isLeft) {
+        // ═══ ПРАВАЯ РУКА — РИСОВАНИЕ ═══
+        const indexTip = kps[8];
+        const indexPip = kps[6];
+
+        if (fingers === 1) {
+          // Один указательный = рисуем
+          gestureText = '☝️ РИСУЮ';
+
+          // Курсор
+          const cx = (indexTip.x / W) * 100;
+          const cy = (indexTip.y / H) * 100;
+          cursorEl.style.display = 'block';
+          cursorEl.style.left = cx + 'vw';
+          cursorEl.style.top  = cy + 'vh';
+          cursorEl.style.background = COLORS[colorIdx].hex;
+          cursorEl.style.width  = DRAW_SIZE * 2 + 'px';
+          cursorEl.style.height = DRAW_SIZE * 2 + 'px';
+
+          // Рисуем линию
+          drawCtx.lineCap = 'round';
+          drawCtx.lineJoin = 'round';
+          drawCtx.strokeStyle = COLORS[colorIdx].hex;
+          drawCtx.lineWidth = DRAW_SIZE * 2;
+          drawCtx.shadowColor = COLORS[colorIdx].hex;
+          drawCtx.shadowBlur = 8;
+
+          if (lastDrawX !== null) {
+            drawCtx.beginPath();
+            drawCtx.moveTo(lastDrawX, lastDrawY);
+            drawCtx.lineTo(indexTip.x, indexTip.y);
+            drawCtx.stroke();
+          } else {
+            // Точка при первом касании
+            drawCtx.beginPath();
+            drawCtx.arc(indexTip.x, indexTip.y, DRAW_SIZE, 0, Math.PI * 2);
+            drawCtx.fillStyle = COLORS[colorIdx].hex;
+            drawCtx.fill();
+          }
+          drawCtx.shadowBlur = 0;
+          lastDrawX = indexTip.x;
+          lastDrawY = indexTip.y;
+          isDrawing = true;
+
+          // Светящийся след на кончике
+          drawFingerGlow(camCtx, indexTip.x, indexTip.y, COLORS[colorIdx].hex);
+
+        } else if (fingers === 2) {
+          // Два пальца = стираем
+          gestureText = '✌️ СТИРАЮ';
+          const mx = (kps[8].x + kps[12].x) / 2;
+          const my = (kps[8].y + kps[12].y) / 2;
+
+          cursorEl.style.display = 'block';
+          cursorEl.style.left = (mx / W * 100) + 'vw';
+          cursorEl.style.top  = (my / H * 100) + 'vh';
+          cursorEl.style.background = 'rgba(255,255,255,0.2)';
+          cursorEl.style.width  = ERASE_SIZE + 'px';
+          cursorEl.style.height = ERASE_SIZE + 'px';
+
+          drawCtx.save();
+          drawCtx.globalCompositeOperation = 'destination-out';
+          drawCtx.beginPath();
+          drawCtx.arc(mx, my, ERASE_SIZE / 2, 0, Math.PI * 2);
+          drawCtx.fillStyle = 'rgba(0,0,0,1)';
+          drawCtx.fill();
+          drawCtx.restore();
+
+          // Круг ластика на камере
+          camCtx.beginPath();
+          camCtx.arc(mx, my, ERASE_SIZE / 2, 0, Math.PI * 2);
+          camCtx.strokeStyle = 'rgba(255,255,255,0.6)';
+          camCtx.lineWidth = 2;
+          camCtx.stroke();
+
+          lastDrawX = null; lastDrawY = null; isDrawing = false;
+
+        } else {
+          // Не рисуем
+          lastDrawX = null; lastDrawY = null; isDrawing = false;
+          cursorEl.style.display = 'none';
+          if (fingers === 0)     gestureText = '✊ КУЛАК — поднять 1 палец чтобы рисовать';
+          else if (fingers >= 3) gestureText = `🖐 ${fingers} ПАЛЬЦА`;
+        }
+
+      } else {
+        // ═══ ЛЕВАЯ РУКА — СМЕНА ЦВЕТА ═══
+        const idx8  = lms[8];   // указательный tip (нормализован)
+        const idx12 = lms[12];  // средний tip
+
+        const f = fingers;
+
+        if (f === 1) {
+          // Указательный вниз = следующий цвет
+          const pointingDown = isFingerPointingDown(lms, 8, 6);
+          if (pointingDown && gesture.cooldown === 0) {
+            setColor(colorIdx + 1);
+            gesture.cooldown = 30;
+            showColorFlash('СЛЕДУЮЩИЙ ЦВЕТ →');
+          }
+          gestureText = pointingDown
+            ? `👇 СЛЕДУЮЩИЙ: ${COLORS[(colorIdx + 1) % COLORS.length].name}`
+            : `☝️ ЛЕВАЯ: 1 ПАЛЕЦ ВНИЗ = СЛЕД. ЦВЕТ`;
+
+        } else if (f === 2) {
+          // Два пальца вниз = предыдущий цвет
+          const both = isFingerPointingDown(lms, 8, 6) && isFingerPointingDown(lms, 12, 10);
+          if (both && gesture.cooldown === 0) {
+            setColor(colorIdx - 1);
+            gesture.cooldown = 30;
+            showColorFlash('← ПРЕДЫДУЩИЙ ЦВЕТ');
+          }
+          gestureText = both
+            ? `👇👇 ПРЕДЫДУЩИЙ: ${COLORS[(colorIdx - 1 + COLORS.length) % COLORS.length].name}`
+            : `✌️ ЛЕВАЯ: 2 ПАЛЬЦА ВНИЗ = ПРЕД. ЦВЕТ`;
+        } else {
+          gestureText = `🤚 ЛЕВАЯ: 1↓=след цвет  2↓=пред цвет`;
+        }
+      }
+    });
+  } else {
+    cursorEl.style.display = 'none';
+    lastDrawX = null; lastDrawY = null; isDrawing = false;
+  }
+
+  gestureEl.textContent = gestureText;
+}
+
+// ════════════════════════════════════════
+//  DRAW HELPERS
+// ════════════════════════════════════════
+function drawHandSkeleton(c, kps, color, label) {
+  HAND_CONN.forEach(([a, b]) => {
+    c.beginPath();
+    c.moveTo(kps[a].x, kps[a].y);
+    c.lineTo(kps[b].x, kps[b].y);
+    c.strokeStyle = color; c.lineWidth = 2.5; c.globalAlpha = 0.88;
+    c.stroke();
+  });
+  kps.forEach((kp, i) => {
+    const isTip = TIPS.includes(i);
+    c.beginPath();
+    c.arc(kp.x, kp.y, isTip ? 6 : (i === 0 ? 7 : 4), 0, Math.PI * 2);
+    c.fillStyle = color; c.globalAlpha = 1; c.fill();
+    if (isTip) {
+      c.beginPath(); c.arc(kp.x, kp.y, 10, 0, Math.PI * 2);
+      c.strokeStyle = color; c.lineWidth = 1.2; c.globalAlpha = 0.3; c.stroke();
+    }
+  });
+  c.globalAlpha = 1;
+  c.font = 'bold 18px Courier New';
+  c.fillStyle = color; c.textAlign = 'center';
+  c.shadowColor = color; c.shadowBlur = 10;
+  c.fillText(label, kps[0].x, kps[0].y + 26);
+  c.shadowBlur = 0;
+}
+
+function drawFingerGlow(c, x, y, color) {
+  const r = DRAW_SIZE + 4;
+  c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2);
+  c.strokeStyle = color; c.lineWidth = 3;
+  c.shadowColor = color; c.shadowBlur = 20;
+  c.stroke(); c.shadowBlur = 0;
+}
+
+// Флэш при смене цвета
+let flashTimeout = null;
+const flashEl = document.createElement('div');
+flashEl.style.cssText = `
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%);
+  color: #fff; font-size: 22px; font-family: 'Courier New';
+  text-shadow: 0 0 20px currentColor; pointer-events: none;
+  z-index: 50; opacity: 0; transition: opacity 0.3s;
+  background: rgba(0,0,0,0.6); padding: 10px 20px; border-radius: 4px;
+  border: 1px solid currentColor;
+`;
+document.body.appendChild(flashEl);
+
+function showColorFlash(text) {
+  flashEl.textContent = text + ' — ' + COLORS[colorIdx].name;
+  flashEl.style.color = COLORS[colorIdx].hex;
+  flashEl.style.borderColor = COLORS[colorIdx].hex;
+  flashEl.style.opacity = '1';
+  if (flashTimeout) clearTimeout(flashTimeout);
+  flashTimeout = setTimeout(() => { flashEl.style.opacity = '0'; }, 1200);
+}
+
+// ════════════════════════════════════════
+//  START
+// ════════════════════════════════════════
+startCamera('user');
+</script>
+</body>
+</html>
